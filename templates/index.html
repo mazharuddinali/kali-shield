@@ -1,143 +1,229 @@
 <!DOCTYPE html>
-<html>
+<html lang="en">
 <head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <title>KALI SHIELD - CYBER DEFENSE</title>
     <style>
         body { background: #0a0a0a; color: #00ff41; font-family: 'Courier New', monospace; padding: 20px; }
         .grid { display: grid; grid-template-columns: 1fr 1fr; gap: 20px; }
-        .card { border: 1px solid #00ff41; padding: 15px; background: #000; box-shadow: 0 0 8px #00ff4144; }
-        /* Policy card styling */
-        .policy-card { grid-column: span 2; border-color: #ff003c; margin-bottom: 20px; text-align: center; }
+        .card { border: 1px solid #00ff41; padding: 15px; background: #000; box-shadow: 0 0 8px #00ff4144; min-width: 0; }
+        .policy-card { border-color: #ff003c; margin-bottom: 20px; text-align: center; }
         h2 { border-bottom: 1px solid #00ff41; padding-bottom: 10px; margin-top: 0; font-size: 1.2em; }
-        table { width: 100%; font-size: 11px; border-collapse: collapse; }
+        table { width: 100%; font-size: 11px; border-collapse: collapse; overflow-wrap: anywhere; }
         th { text-align: left; color: #00bcd4; padding: 5px; }
         td { padding: 5px; border-bottom: 1px solid #1a1a1a; }
         .loc-tag { color: #ff9d00; font-weight: bold; }
-        input { background: #111; border: 1px solid #00ff41; color: #00ff41; padding: 5px; width: 60px; }
+        input { background: #111; border: 1px solid #00ff41; color: #00ff41; padding: 5px; width: 80px; }
         button { background: #00ff41; color: #000; border: none; padding: 6px 10px; cursor: pointer; font-weight: bold; margin: 2px; }
         button:hover { background: #fff; }
-        .btn-deny { background: #ff003c; color: white; }
-        .btn-secure { background: #ff003c; color: white; padding: 10px 20px; }
-        #log-box { background: #050505; color: #008f11; padding: 10px; height: 120px; overflow-y: auto; font-size: 11px; margin-top: 20px; border: 1px solid #333; line-height: 1.4; }
+        button:disabled { opacity: .5; cursor: wait; }
+        .btn-deny, .btn-secure { background: #ff003c; color: white; }
+        .btn-secure { padding: 10px 20px; }
+        #log-box { background: #050505; color: #008f11; padding: 10px; height: 120px; overflow-y: auto; font-size: 11px; margin-top: 20px; border: 1px solid #333; line-height: 1.4; white-space: pre-wrap; overflow-wrap: anywhere; }
+        .status-message { min-height: 1.2em; font-size: 11px; color: #aaa; }
+        @media (max-width: 760px) { .grid { grid-template-columns: 1fr; } .policy-card { grid-column: auto; } }
     </style>
 </head>
 <body>
     <h1 style="text-align:center;">🛡️ KALI SHIELD: ADVANCED DEFENSE SYSTEM</h1>
 
     <div class="card policy-card">
-        <h2 style="color: #ff003c; border-color: #ff003c;">🚨 SYSTEM SECURITY POLICY (PROACTIVE)</h2>
+        <h2 style="color: #ff003c; border-color: #ff003c;">SYSTEM SECURITY POLICY</h2>
         <div style="padding: 10px;">
-            <span id="policy-display">CURRENT STATUS: <strong style="color: #00ff41;">STANDARD (ALLOW ON ARRIVAL)</strong></span>
+            <span id="policy-display">CURRENT STATUS: STANDARD (ALLOW ON ARRIVAL)</span>
             <br><br>
-            <button class="btn-secure" onclick="setPolicy('secure')">ENABLE GLOBAL LOCKDOWN</button>
-            <button onclick="setPolicy('open')" style="background:#444; color:white; padding: 10px 20px;">RESTORE DEFAULT</button>
+            <button class="btn-secure" id="enable-lockdown">ENABLE GLOBAL LOCKDOWN</button>
+            <button id="restore-default" style="background:#444; color:white; padding: 10px 20px;">RESTORE DEFAULT</button>
+            <p class="status-message" id="policy-status" role="status"></p>
         </div>
-        <p style="font-size: 10px; color: #888;">* Secure mode blocks all USB devices at the kernel level before drivers initialize.</p>
+        <p style="font-size: 10px; color: #888;">Secure mode applies a udev rule intended to deny newly attached USB devices. Existing devices may require separate blocking.</p>
     </div>
 
     <div class="grid">
         <div class="card">
-            <h2>🔥 FIREWALL CONTROL</h2>
-            <input type="number" id="port-num" placeholder="Port">
-            <button onclick="fw('block')">BLOCK PORT</button>
-            <button onclick="fw('unblock')" style="background:#444; color:white;">UNBLOCK</button>
-            <p id="fw-status" style="font-size: 10px; color: #888;"></p>
+            <h2>FIREWALL CONTROL</h2>
+            <input type="number" id="port-num" placeholder="Port" min="1" max="65535" inputmode="numeric">
+            <button id="block-port">BLOCK PORT</button>
+            <button id="unblock-port" style="background:#444; color:white;">UNBLOCK</button>
+            <p id="fw-status" class="status-message" role="status"></p>
         </div>
 
         <div class="card">
-            <h2>📡 TRAFFIC & GEOLOCATION</h2>
+            <h2>TRAFFIC &amp; GEOLOCATION</h2>
             <table>
-                <thead>
-                    <tr><th>SOURCE IP</th><th>LOCATION</th><th>PORT</th></tr>
-                </thead>
+                <thead><tr><th>SOURCE IP</th><th>LOCATION</th><th>PORT</th></tr></thead>
                 <tbody id="traffic-body"></tbody>
             </table>
         </div>
 
-        <div class="card" style="grid-column: span 2;">
-            <h2>🔌 USB HARDWARE SECURITY</h2>
+        <div class="card" style="grid-column: 1 / -1;">
+            <h2>USB HARDWARE SECURITY</h2>
             <table>
-                <thead>
-                    <tr><th>ID</th><th>PRODUCT NAME</th><th>STATUS</th><th>ACTION</th></tr>
-                </thead>
+                <thead><tr><th>ID</th><th>PRODUCT NAME</th><th>STATUS</th><th>ACTION</th></tr></thead>
                 <tbody id="usb-body"></tbody>
             </table>
         </div>
     </div>
 
-    <div id="log-box">System Initialized... Waiting for events.</div>
+    <div id="log-box" aria-live="polite">System initialized. Waiting for events.</div>
 
     <script>
-        // NEW: Function to trigger proactive lockdown
-        function setPolicy(mode) {
-            fetch('/api/global_policy', {
-                method: 'POST',
-                headers: {'Content-Type': 'application/json'},
-                body: JSON.stringify({status: mode})
-            })
-            .then(r => r.json())
-            .then(d => {
-                const display = document.getElementById('policy-display');
-                if(mode === 'secure') {
-                    display.innerHTML = 'CURRENT STATUS: <strong style="color: #ff003c;">SECURE (BLOCK ON ARRIVAL)</strong>';
-                } else {
-                    display.innerHTML = 'CURRENT STATUS: <strong style="color: #00ff41;">STANDARD (ALLOW ON ARRIVAL)</strong>';
+        "use strict";
+
+        const byId = (id) => document.getElementById(id);
+
+        async function apiRequest(url, options = {}) {
+            const response = await fetch(url, options);
+            const data = await response.json().catch(() => ({}));
+            if (!response.ok) {
+                throw new Error(data.message || `Request failed (${response.status})`);
+            }
+            return data;
+        }
+
+        function postJson(url, payload) {
+            return apiRequest(url, {
+                method: "POST",
+                headers: { "Content-Type": "application/json" },
+                body: JSON.stringify(payload)
+            });
+        }
+
+        function addCell(row, value, className) {
+            const cell = document.createElement("td");
+            cell.textContent = value == null ? "" : String(value);
+            if (className) cell.className = className;
+            row.appendChild(cell);
+            return cell;
+        }
+
+        async function setPolicy(mode) {
+            const status = byId("policy-status");
+            status.textContent = "Updating policy...";
+            try {
+                const result = await postJson("/api/global_policy", { status: mode });
+                byId("policy-display").textContent =
+                    result.status === "secure"
+                        ? "CURRENT STATUS: SECURE (BLOCK NEW DEVICES ON ARRIVAL)"
+                        : "CURRENT STATUS: STANDARD (ALLOW ON ARRIVAL)";
+                status.textContent = result.message || "Policy updated.";
+                await updateLogs();
+            } catch (error) {
+                status.textContent = error.message;
+            }
+        }
+
+        async function firewallAction(action) {
+            const port = byId("port-num").value;
+            const status = byId("fw-status");
+            if (!port) {
+                status.textContent = "Enter a port number.";
+                return;
+            }
+            status.textContent = "Applying firewall change...";
+            try {
+                const result = await postJson("/api/firewall", { port, action });
+                status.textContent = result.message || "Firewall request completed.";
+            } catch (error) {
+                status.textContent = error.message;
+            }
+        }
+
+        async function updateLogs() {
+            const logBox = byId("log-box");
+            try {
+                const entries = await apiRequest("/api/logs");
+                logBox.replaceChildren();
+                if (!Array.isArray(entries) || entries.length === 0) {
+                    logBox.textContent = "No activity recorded yet.";
+                    return;
                 }
-                updateLogs(); // Refresh logs to show policy change
-            });
+                for (const entry of entries.slice().reverse()) {
+                    const line = document.createElement("div");
+                    line.textContent = String(entry);
+                    logBox.appendChild(line);
+                }
+            } catch (error) {
+                logBox.textContent = `Unable to load logs: ${error.message}`;
+            }
         }
 
-        function fw(action) {
-            const port = document.getElementById('port-num').value;
-            fetch('/api/firewall', {
-                method: 'POST',
-                headers: {'Content-Type': 'application/json'},
-                body: JSON.stringify({port: port, action: action})
-            }).then(r => r.json()).then(d => { document.getElementById('fw-status').innerText = d.message; });
+        async function updateTraffic() {
+            const body = byId("traffic-body");
+            try {
+                const packets = await apiRequest("/api/traffic");
+                body.replaceChildren();
+                for (const packet of packets.slice(-8)) {
+                    const row = document.createElement("tr");
+                    addCell(row, packet.src);
+                    addCell(row, packet.loc, "loc-tag");
+                    addCell(row, packet.port);
+                    body.appendChild(row);
+                }
+            } catch (error) {
+                body.replaceChildren();
+                const row = document.createElement("tr");
+                addCell(row, `Traffic unavailable: ${error.message}`);
+                body.appendChild(row);
+            }
         }
 
-        function updateLogs() {
-            fetch('/api/logs').then(r => r.json()).then(data => {
-                const logBox = document.getElementById('log-box');
-                logBox.innerHTML = data.reverse().join('<br>');
-            });
+        async function usbControl(id, action, button) {
+            button.disabled = true;
+            try {
+                await postJson("/api/usb_control", { id, action });
+                await updateUsb();
+            } catch (error) {
+                byId("policy-status").textContent = error.message;
+            } finally {
+                button.disabled = false;
+            }
         }
 
-        function updateData() {
-            fetch('/api/traffic').then(r => r.json()).then(data => {
-                const b = document.getElementById('traffic-body');
-                b.innerHTML = data.slice(-8).map(p => `
-                    <tr>
-                        <td>${p.src}</td>
-                        <td class="loc-tag">${p.loc}</td>
-                        <td>${p.port}</td>
-                    </tr>`).join('');
-            });
+        async function updateUsb() {
+            const body = byId("usb-body");
+            try {
+                const devices = await apiRequest("/api/usb");
+                body.replaceChildren();
+                for (const device of devices) {
+                    const row = document.createElement("tr");
+                    addCell(row, device.id);
+                    addCell(row, device.name);
+                    const stateCell = addCell(row, device.status);
+                    stateCell.style.color = device.status === "Active" ? "#00ff41" : "#ff003c";
 
-            fetch('/api/usb').then(r => r.json()).then(data => {
-                const b = document.getElementById('usb-body');
-                b.innerHTML = data.map(d => `
-                    <tr>
-                        <td>${d.id}</td>
-                        <td>${d.name}</td>
-                        <td style="color:${d.status=='Active'?'#00ff41':'#ff003c'}">${d.status}</td>
-                        <td><button class="${d.status=='Active'?'btn-deny':''}" onclick="usbCtrl('${d.id}','${d.status=='Active'?'block':'unblock'}')">
-                        ${d.status=='Active'?'DISABLE':'ENABLE'}</button></td>
-                    </tr>`).join('');
-            });
-            updateLogs();
+                    const actionCell = document.createElement("td");
+                    const button = document.createElement("button");
+                    const isActive = device.status === "Active";
+                    button.textContent = isActive ? "DISABLE" : "ENABLE";
+                    button.className = isActive ? "btn-deny" : "";
+                    button.addEventListener("click", () => {
+                        usbControl(device.id, isActive ? "block" : "unblock", button);
+                    });
+                    actionCell.appendChild(button);
+                    row.appendChild(actionCell);
+                    body.appendChild(row);
+                }
+            } catch (error) {
+                body.replaceChildren();
+                const row = document.createElement("tr");
+                addCell(row, `USB status unavailable: ${error.message}`);
+                body.appendChild(row);
+            }
         }
 
-        function usbCtrl(id, action) {
-            fetch('/api/usb_control', {
-                method: 'POST',
-                headers: {'Content-Type': 'application/json'},
-                body: JSON.stringify({id: id, action: action})
-            }).then(() => updateData());
+        byId("enable-lockdown").addEventListener("click", () => setPolicy("secure"));
+        byId("restore-default").addEventListener("click", () => setPolicy("open"));
+        byId("block-port").addEventListener("click", () => firewallAction("block"));
+        byId("unblock-port").addEventListener("click", () => firewallAction("unblock"));
+
+        async function refreshDashboard() {
+            await Promise.all([updateTraffic(), updateUsb(), updateLogs()]);
         }
 
-        setInterval(updateData, 2000);
-        updateData();
+        refreshDashboard();
+        window.setInterval(refreshDashboard, 3000);
     </script>
 </body>
 </html>
