@@ -1,155 +1,370 @@
-from flask import Flask, render_template, jsonify, request
-import subprocess
+
 import os
-import threading
 import time
 import datetime
+import threading
+import ipaddress
 import requests
+
 from collections import deque
+from flask import Flask, render_template, jsonify, request
 from scapy.all import sniff, IP, TCP, UDP
+
+from usb_manager import (
+    get_usb_devices,
+    toggle_usb,
+    set_global_lockdown
+)
+
+from firewall_manager import add_rule, remove_rule
+
 
 app = Flask(__name__)
 
-# --- CONFIGURATION ---
+# ---------------- CONFIGURATION ----------------
+
 LOG_FILE = "kali_shield.log"
-UDEV_RULE_PATH = "/etc/udev/rules.d/99-kali-shield.rules" # Path for proactive rule
+
 packet_log = deque(maxlen=50)
 geo_cache = {}
-INTERFACE = "eth0" 
+
+INTERFACE = os.environ.get("KALI_SHIELD_INTERFACE", "eth0")
+
+PROTECTED_PORTS = {22, 5000}
+
+# ------------------------------------------------
+# ACTIVITY LOGGING
+# ------------------------------------------------
 
 def log_event(category, message):
-    timestamp = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    timestamp = datetime.datetime.now().strftime(
+        "%Y-%m-%d %H:%M:%S"
+    )
+
     entry = f"[{timestamp}] [{category.upper()}] {message}"
-    with open(LOG_FILE, "a") as f:
-        f.write(entry + "\n")
+
+    try:
+        with open(LOG_FILE, "a", encoding="utf-8") as file:
+            file.write(entry + "\n")
+
+    except OSError as error:
+        print(f"Logging error: {error}")
+
     return entry
 
-# --- NEW: PROACTIVE USB POLICY LOGIC ---
-def update_udev_policy(block_all=True):
-    """Creates or removes a udev rule to block USBs the instant they are plugged in."""
-    try:
-        if block_all:
-            # This rule tells the kernel: if a USB is added, set authorized to 0 immediately
-            rule = 'ACTION=="add", SUBSYSTEM=="usb", ATTR{authorized}="0"'
-            with open(UDEV_RULE_PATH, "w") as f:
-                f.write(rule)
-            log_event("POLICY", "Proactive USB Lockdown ENABLED (Block on arrival)")
-        else:
-            if os.path.exists(UDEV_RULE_PATH):
-                os.remove(UDEV_RULE_PATH)
-            log_event("POLICY", "Proactive USB Lockdown DISABLED (Allow by default)")
-        
-        # Reload udev rules so the kernel recognizes the change
-        subprocess.run(["udevadm", "control", "--reload-rules"], check=True)
-        # Trigger applies it to devices already plugged in if necessary
-        subprocess.run(["udevadm", "trigger"], check=True)
-        return True
-    except Exception as e:
-        log_event("ERROR", f"Failed to update policy: {e}")
-        return False
+
+# ------------------------------------------------
+# IP GEOLOCATION
+# ------------------------------------------------
 
 def get_ip_location(ip):
-    if ip in ["127.0.0.1", "localhost"] or ip.startswith("192.168.") or ip.startswith("10."):
-        return "Local Network"
-    if ip in geo_cache:
-        return geo_cache[ip]
     try:
-        resp = requests.get(f"http://ip-api.com/json/{ip}", timeout=1).json()
-        if resp.get('status') == 'success':
-            loc = f"{resp.get('city')}, {resp.get('countryCode')}"
-            geo_cache[ip] = loc
-            return loc
-    except:
+        address = ipaddress.ip_address(ip)
+
+        if not address.is_global:
+            return "Local / Private Network"
+
+        if ip in geo_cache:
+            return geo_cache[ip]
+
+        response = requests.get(
+            f"http://ip-api.com/json/{ip}",
+            params={"fields": "status,city,countryCode"},
+            timeout=3
+        )
+
+        response.raise_for_status()
+        data = response.json()
+
+        if data.get("status") == "success":
+            location = (
+                f"{data.get('city', 'Unknown')}, "
+                f"{data.get('countryCode', 'Unknown')}"
+            )
+
+            geo_cache[ip] = location
+            return location
+
+    except (ValueError, requests.RequestException):
         pass
+
     return "Unknown"
 
-# --- TRAFFIC MONITORING ---
+
+# ------------------------------------------------
+# NETWORK TRAFFIC MONITORING
+# ------------------------------------------------
+
 def process_packet(packet):
-    if IP in packet:
-        src_ip = packet[IP].src
-        proto = "TCP" if TCP in packet else "UDP" if UDP in packet else "Other"
-        port = packet[packet.payload.name].dport if hasattr(packet[packet.payload.name], 'dport') else "-"
-        entry = {
-            "time": time.strftime("%H:%M:%S"),
-            "src": src_ip,
-            "loc": get_ip_location(src_ip),
-            "dst": packet[IP].dst,
-            "proto": proto,
-            "port": port
-        }
-        packet_log.append(entry)
+
+    if IP not in packet:
+        return
+
+    ip_layer = packet[IP]
+
+    protocol = "Other"
+    destination_port = "-"
+
+    if TCP in packet:
+        protocol = "TCP"
+        destination_port = packet[TCP].dport
+
+    elif UDP in packet:
+        protocol = "UDP"
+        destination_port = packet[UDP].dport
+
+    entry = {
+        "time": time.strftime("%H:%M:%S"),
+        "src": ip_layer.src,
+        "dst": ip_layer.dst,
+        "loc": get_ip_location(ip_layer.src),
+        "proto": protocol,
+        "port": destination_port
+    }
+
+    packet_log.append(entry)
+
 
 def start_sniffing():
-    sniff(iface=INTERFACE, prn=process_packet, store=False)
 
-# --- ROUTES ---
-@app.route('/')
+    try:
+        print(f"[+] Starting packet monitoring on {INTERFACE}")
+
+        sniff(
+            iface=INTERFACE,
+            prn=process_packet,
+            store=False
+        )
+
+    except Exception as error:
+        log_event(
+            "ERROR",
+            f"Traffic monitoring failed: {error}"
+        )
+
+        print(f"Traffic monitoring error: {error}")
+
+
+# ------------------------------------------------
+# DASHBOARD
+# ------------------------------------------------
+
+@app.route("/")
 def index():
-    return render_template('index.html')
+    return render_template("index.html")
 
-# --- NEW ROUTE: TRIGGER PROACTIVE POLICY ---
-@app.route('/api/global_policy', methods=['POST'])
+
+# ------------------------------------------------
+# GLOBAL USB SECURITY POLICY
+# ------------------------------------------------
+
+@app.route("/api/global_policy", methods=["POST"])
 def global_policy():
-    data = request.json
-    status = data.get('status') # Expecting 'secure' or 'open'
-    success = update_udev_policy(block_all=(status == 'secure'))
-    return jsonify({"message": "System Policy Updated" if success else "Error updating policy"})
 
-@app.route('/api/traffic')
+    data = request.get_json(silent=True)
+
+    if not isinstance(data, dict):
+        return jsonify({"message": "Invalid JSON request"}), 400
+
+    status = data.get("status")
+
+    if status not in ("secure", "open"):
+        return jsonify({"message": "Invalid policy status"}), 400
+
+    enable_lockdown = status == "secure"
+
+    success = set_global_lockdown(enable_lockdown)
+
+    if not success:
+        log_event(
+            "ERROR",
+            f"Failed to update USB policy: {status}"
+        )
+
+        return jsonify({
+            "message": "Error updating USB security policy"
+        }), 500
+
+    log_event(
+        "USB POLICY",
+        f"Global USB policy changed to {status}"
+    )
+
+    return jsonify({
+        "message": "System Policy Updated",
+        "status": status
+    })
+
+
+# ------------------------------------------------
+# NETWORK TRAFFIC API
+# ------------------------------------------------
+
+@app.route("/api/traffic")
 def get_traffic():
     return jsonify(list(packet_log))
 
-@app.route('/api/logs')
+
+# ------------------------------------------------
+# ACTIVITY LOG API
+# ------------------------------------------------
+
+@app.route("/api/logs")
 def get_logs():
-    if not os.path.exists(LOG_FILE): return jsonify([])
-    with open(LOG_FILE, "r") as f:
-        return jsonify(f.readlines()[-15:])
 
-@app.route('/api/firewall', methods=['POST'])
-def firewall_control():
-    data = request.json
-    port, action = data.get('port'), data.get('action')
-    if not port or int(port) in [22, 5000]:
-        return jsonify({"message": "Protected Port"}), 400
-    
-    flag = "-A" if action == "block" else "-D"
-    cmd = f"iptables {flag} INPUT -p tcp --dport {port} -j DROP"
+    if not os.path.exists(LOG_FILE):
+        return jsonify([])
+
     try:
-        subprocess.run(cmd.split(), check=True)
-        msg = log_event("Firewall", f"{action.upper()}ED port {port}")
-        return jsonify({"message": msg})
-    except:
-        return jsonify({"message": "Error: Rule conflict or permission issue"}), 500
+        with open(LOG_FILE, "r", encoding="utf-8") as file:
+            return jsonify(file.readlines()[-15:])
 
-@app.route('/api/usb')
+    except OSError:
+        return jsonify({
+            "message": "Unable to read activity logs"
+        }), 500
+
+
+# ------------------------------------------------
+# FIREWALL MANAGEMENT
+# ------------------------------------------------
+
+@app.route("/api/firewall", methods=["POST"])
+def firewall_control():
+
+    data = request.get_json(silent=True)
+
+    if not isinstance(data, dict):
+        return jsonify({"message": "Invalid JSON request"}), 400
+
+    port = data.get("port")
+    action = data.get("action")
+
+    if action not in ("block", "unblock"):
+        return jsonify({"message": "Invalid firewall action"}), 400
+
+    try:
+        port = int(port)
+    except (TypeError, ValueError):
+        return jsonify({"message": "Invalid port number"}), 400
+
+    if not 1 <= port <= 65535:
+        return jsonify({"message": "Port must be between 1 and 65535"}), 400
+
+    if port in PROTECTED_PORTS:
+        return jsonify({
+            "message": f"Port {port} is protected"
+        }), 400
+
+    try:
+
+        if action == "block":
+            message = add_rule(port, protocol="tcp")
+
+        else:
+            message = remove_rule(port, protocol="tcp")
+
+        if message.startswith("Error:"):
+            log_event("ERROR", message)
+            return jsonify({"message": message}), 500
+
+        log_event(
+            "FIREWALL",
+            f"{action.upper()} port {port}: {message}"
+        )
+
+        return jsonify({"message": message})
+
+    except Exception as error:
+
+        log_event(
+            "ERROR",
+            f"Firewall operation failed: {error}"
+        )
+
+        return jsonify({
+            "message": "Firewall operation failed"
+        }), 500
+
+
+# ------------------------------------------------
+# USB DEVICE MANAGEMENT
+# ------------------------------------------------
+
+@app.route("/api/usb")
 def get_usb():
-    devices = []
-    base = "/sys/bus/usb/devices"
-    if os.path.exists(base):
-        for d in os.listdir(base):
-            p = os.path.join(base, d)
-            if os.path.exists(os.path.join(p, 'product')):
-                with open(os.path.join(p, 'product'), 'r') as f: name = f.read().strip()
-                with open(os.path.join(p, 'authorized'), 'r') as f: auth = f.read().strip()
-                devices.append({"id": d, "name": name, "status": "Active" if auth == "1" else "Blocked"})
+
+    devices = get_usb_devices()
+
     return jsonify(devices)
 
-@app.route('/api/usb_control', methods=['POST'])
-def usb_control():
-    data = request.json
-    dev_id, action = data.get('id'), data.get('action')
-    val = "1" if action == "unblock" else "0"
-    try:
-        with open(f"/sys/bus/usb/devices/{dev_id}/authorized", "w") as f:
-            f.write(val)
-        log_event("USB", f"{action.upper()}ED device {dev_id}")
-        return jsonify({"message": "Success"})
-    except:
-        return jsonify({"message": "Permission Denied"}), 500
 
-if __name__ == '__main__':
-    if os.geteuid() != 0:
-        print("!!! RUN AS SUDO !!!")
-        exit()
-    threading.Thread(target=start_sniffing, daemon=True).start()
-    app.run(host='0.0.0.0', port=5000)
+# ------------------------------------------------
+# INDIVIDUAL USB CONTROL
+# ------------------------------------------------
+
+@app.route("/api/usb_control", methods=["POST"])
+def usb_control():
+
+    data = request.get_json(silent=True)
+
+    if not isinstance(data, dict):
+        return jsonify({"message": "Invalid JSON request"}), 400
+
+    device_id = data.get("id")
+    action = data.get("action")
+
+    if action not in ("block", "unblock"):
+        return jsonify({"message": "Invalid USB action"}), 400
+
+    success = toggle_usb(device_id, action)
+
+    if not success:
+        return jsonify({
+            "message": "USB operation failed. Check device ID and permissions."
+        }), 400
+
+    log_event(
+        "USB",
+        f"{action.upper()}ED device {device_id}"
+    )
+
+    return jsonify({
+        "message": "USB operation successful"
+    })
+
+
+# ------------------------------------------------
+# APPLICATION STARTUP
+# ------------------------------------------------
+
+if __name__ == "__main__":
+
+    if not hasattr(os, "geteuid") or os.geteuid() != 0:
+        print("ERROR: Kali Shield must be run with sudo on Linux.")
+        raise SystemExit(1)
+
+    print("-------------------------------------")
+    print("       KALI SHIELD DEFENSE SYSTEM")
+    print("-------------------------------------")
+
+    print(f"[+] Network Interface: {INTERFACE}")
+    print("[+] Initializing traffic monitoring...")
+
+    monitoring_thread = threading.Thread(
+        target=start_sniffing,
+        daemon=True
+    )
+
+    monitoring_thread.start()
+
+    print("[+] Starting Flask dashboard...")
+
+    # 0.0.0.0 allows access from the Windows host
+    # through the VMware network.
+    app.run(
+        host="0.0.0.0",
+        port=5000,
+        debug=False,
+        threaded=True
+    )
